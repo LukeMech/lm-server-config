@@ -5,7 +5,7 @@
 # (pybabel compiles the sites' .po catalogs at start).
 Flask==3.1.3
 Flask-Babel==4.0.0
-Babel==2.18.0
+Babel==2.19.0
 gunicorn==27.0.1
 
 # exp (LukeMech/CV): rendercv renders the CV at every pull, pdf-compressor
