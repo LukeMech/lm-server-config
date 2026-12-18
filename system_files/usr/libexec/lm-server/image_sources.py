@@ -9,14 +9,13 @@ A quadlet opts in with a label on its container:
 runs now, so e.g. Immich's database follows the release of the Immich server
 that auto-update brought in. The image is the first `image:` in that file of
 the same repository as the container's (its tag; a digest there is dropped).
-A different major -- the tag's part before the first "-", e.g. Postgres 14 --
-is never switched to: that needs a data migration by hand. A version set in
+Source-selected tags are followed even across major changes. A version set in
 lm-server.toml (`versions = { ... }`, a drop-in of its own) wins over the source.
 
 Without --apply: what each such container runs and what its source names.
---apply (after `podman auto-update`): a container behind its source gets the
-source's image as a quadlet drop-in, /etc/containers/systemd/<unit>.d/
-image-source.conf, pulled before its service is restarted.
+--apply: a container behind its source gets the source's image as a quadlet
+drop-in, /etc/containers/systemd/<unit>.d/image-source.conf, pulled before
+its service is restarted.
 """
 import json
 import os
@@ -79,8 +78,6 @@ def wanted(url, image):
     for ref in IMAGE_LINE.findall(text):
         r_repo, r_tag = split(ref)
         if r_repo == repo:
-            if r_tag.split("-", 1)[0] != tag.split("-", 1)[0]:
-                raise RuntimeError(f"source names {r_repo}:{r_tag} -- another major, migrate by hand")
             return f"{repo}:{r_tag}"
     raise RuntimeError(f"no {repo} image in the source")
 

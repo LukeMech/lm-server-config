@@ -120,8 +120,10 @@ version (`1.6.0`) stays put. lm-server writes it as a drop-in,
 `docker-compose.yml` of the Immich release the server runs
 (`Label=lm-server.source=...` on its quadlet). After each container update
 `image_sources.py` reads that file and switches the database to it (a drop-in,
-`image-source.conf`; never to another Postgres major). Cockpit shows it as
-*Up to date* with a *Source* link to the file. A version in `versions` wins.
+`image-source.conf`), including when the image tag changes Postgres major.
+After a config sync restarts Immich, it checks and applies the matching database
+image right away. Cockpit shows it as *Up to date* with a *Source* link to the
+file. A version in `versions` wins.
 
 **Unused images** are removed after every container update: the ones an update
 replaced, tags no quadlet names any more, dangling layers. An image stays while
