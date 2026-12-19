@@ -9,20 +9,27 @@ A quadlet opts in with a label on its container:
 runs now, so e.g. Immich's database follows the release of the Immich server
 that auto-update brought in. The image is the first `image:` in that file of
 the same repository as the container's (its tag; a digest there is dropped).
-Source-selected tags are followed even across major changes. A version set in
-lm-server.toml (`versions = { ... }`, a drop-in of its own) wins over the source.
+A different major -- the tag's part before the first "-", e.g. Postgres 14 --
+needs its data moved: a container labelled lm-server.migrate=postgres gets a
+newer major by dump and restore (pg_major.py: the service stops meanwhile, and
+on any failure is put back as it was); any other is left as it is, with a
+warning. A version set in lm-server.toml (`versions = { ... }`, a drop-in of
+its own) wins over the source.
 
 Without --apply: what each such container runs and what its source names.
 --apply: a container behind its source gets the source's image as a quadlet
 drop-in, /etc/containers/systemd/<unit>.d/image-source.conf, pulled before
 its service is restarted.
 """
+import fcntl
 import json
 import os
 import re
 import subprocess
 import sys
 import urllib.request
+
+import pg_major
 
 LABEL = "lm-server.source"
 DROPIN = "image-source.conf"
@@ -96,21 +103,43 @@ def pinned(unit):
     return False
 
 
+def major_change(c):
+    """For a source naming another major: "" if apply() moves the data there
+    (sets c["migrate"]), else why it's left as it is."""
+    old_tag, new_tag = split(c["image"])[1], split(c["wanted"])[1]
+    if old_tag.split("-", 1)[0] == new_tag.split("-", 1)[0]:
+        return ""
+    if c["labels"].get(pg_major.LABEL) != "postgres":
+        return f"source names {c['wanted']} -- another major, migrate by hand"
+    old, new = pg_major.major(c["image"]), pg_major.major(c["wanted"])
+    if old is None or new is None or new < old:
+        return f"source names {c['wanted']} -- not a newer Postgres major than {old_tag}"
+    if pg_major.failed_before(c["container"], c["wanted"]):
+        return (f"upgrade to {c['wanted']} failed before (see the journal) -- "
+                f"remove {pg_major.marker(c['container'])} to try again")
+    c["migrate"] = True
+    return ""
+
+
 def check(items, fetch=True):
-    """Fills in source/wanted/pinned/error of each container dict (container,
-    image, image_id, unit, labels) that has a source. fetch=False: only the
-    source's URL."""
+    """Fills in source/wanted/pinned/error/migrate of each container dict
+    (container, image, image_id, unit, labels) that has a source. fetch=False:
+    only the source's URL."""
     sourced = [c for c in items if (c.get("labels") or {}).get(LABEL)]
     if not sourced:
         return []
     vers = versions(items)
     for c in sourced:
-        c["source"], c["wanted"], c["error"] = "", "", ""
+        c["source"], c["wanted"], c["error"], c["migrate"] = "", "", "", False
         c["pinned"] = pinned(c["unit"])
         try:
             c["source"] = resolve(c["labels"][LABEL], vers)
             if fetch and not c["pinned"]:
                 c["wanted"] = wanted(c["source"], c["image"])
+                why = major_change(c)
+                if why:
+                    c["wanted"] = ""
+                    raise RuntimeError(why)
         except (RuntimeError, OSError, ValueError) as ex:
             c["error"] = str(ex)
     return sourced
@@ -135,9 +164,13 @@ def apply(c):
     pull = run("podman", "pull", "-q", c["wanted"], timeout=1800)
     if pull.returncode:
         raise RuntimeError(f"pull {c['wanted']}: {pull.stderr.strip()}")
+    text = f"# lm-server: the image {c['source']} names\n[Container]\nImage={c['wanted']}\n"
+    if c["migrate"]:
+        pg_major.upgrade(c, c["wanted"], path, text)  # restarts it too
+        return
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
-        f.write(f"# lm-server: the image {c['source']} names\n[Container]\nImage={c['wanted']}\n")
+        f.write(text)
     for cmd in (("systemctl", "daemon-reload"), ("systemctl", "restart", c["unit"])):
         r = run(*cmd, timeout=1200)
         if r.returncode:
@@ -147,6 +180,11 @@ def apply(c):
 def main(argv):
     do_apply = "--apply" in argv
     rc = 0
+    if do_apply:
+        # One at a time (podman-auto-update.service and a config sync): a
+        # Postgres upgrade must not be started twice.
+        lock = open("/run/lm-server-image-sources.lock", "w")
+        fcntl.flock(lock, fcntl.LOCK_EX)
     try:
         items = check(containers())
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as ex:
@@ -161,7 +199,8 @@ def main(argv):
         elif c["wanted"] == c["image"]:
             print(f"{c['container']}: {c['image']} (as its source)")
         elif not do_apply:
-            print(f"{c['container']}: {c['image']} -> {c['wanted']} (source: {c['source']})")
+            how = " (new Postgres major: dump and restore)" if c["migrate"] else ""
+            print(f"{c['container']}: {c['image']} -> {c['wanted']}{how} (source: {c['source']})")
         else:
             print(f"lm-server: {c['container']}: {c['image']} -> {c['wanted']}", file=sys.stderr)
             try:

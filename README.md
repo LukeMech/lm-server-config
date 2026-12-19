@@ -120,10 +120,23 @@ version (`1.6.0`) stays put. lm-server writes it as a drop-in,
 `docker-compose.yml` of the Immich release the server runs
 (`Label=lm-server.source=...` on its quadlet). After each container update
 `image_sources.py` reads that file and switches the database to it (a drop-in,
-`image-source.conf`), including when the image tag changes Postgres major.
-After a config sync restarts Immich, it checks and applies the matching database
-image right away. Cockpit shows it as *Up to date* with a *Source* link to the
-file. A version in `versions` wins.
+`image-source.conf`). After a config sync restarts Immich, it checks and
+applies the matching database image right away.
+
+A **new Postgres major** there (14 -> 19) can't just be switched to: the data
+folder of one major doesn't start under another. A container labelled
+`lm-server.migrate=postgres` (Immich's database) is moved over by dump and
+restore (`pg_major.py`): Immich stops, a throw-away container of the old image
+dumps every database, the data folder moves aside to
+`volumes/immich/postgres.pg<old>-<time>/` (with the dump next to it), one of
+the new image restores it into an empty folder, then Immich starts on it. An
+extension the new image lacks is dropped first if nothing uses it (pgvecto.rs
+after Immich's move to VectorChord). Any failure puts everything back on the
+old major, and that image isn't tried again until
+`/var/lib/lm-server/pg-upgrade/immich-database.failed` is removed (Cockpit
+shows why). Needs free space for twice the database. Delete
+`postgres.pg<old>-<time>/` once the new one works. Cockpit shows it as *Up to
+date* with a *Source* link to the file. A version in `versions` wins.
 
 **Unused images** are removed after every container update: the ones an update
 replaced, tags no quadlet names any more, dangling layers. An image stays while

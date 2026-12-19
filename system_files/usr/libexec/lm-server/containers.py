@@ -157,7 +157,7 @@ def main(argv):
         for c in items:
             if c["update"] == "pending" and target(c) in found:
                 c["available"] = dict(found[target(c)], image=target(c))
-            for k in ("labels", "wanted", "pinned"):
+            for k in ("labels", "wanted", "pinned", "migrate"):
                 c.pop(k, None)
 
     items.sort(key=lambda c: (c["service"], c["container"]))
