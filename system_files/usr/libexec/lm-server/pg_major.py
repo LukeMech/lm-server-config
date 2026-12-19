@@ -21,11 +21,8 @@ the old image:
      after Immich moved to VectorChord); if something does, it stops here
   3. the data folder moves to <folder>.pg<old>-<time>/data, an empty one
      takes its place; a throw-away container of the new image initialises it
-     and restores the dumps from the dump folder, mounted read-only (psql -f,
-     ON_ERROR_STOP: any error stops it), then ANALYZE. Not through `podman
-     exec -i`: conmon writes container stdin non-blocking and drops what
-     doesn't fit ("Failed to write to fd container stdin: Resource
-     temporarily unavailable"), so a big dump arrives with holes
+     and the dumps are restored (psql ON_ERROR_STOP: any error stops it),
+     then ANALYZE
   4. the drop-in naming the new image is written, the services start, and
      the database must accept connections
 
@@ -49,13 +46,11 @@ import time
 LABEL = "lm-server.migrate"
 STATE = "/var/lib/lm-server/pg-upgrade"
 READY_TIMEOUT = 900
-DUMP_MOUNT = "/lm-server-dump"
 # Immich's restore guide: pg_dump empties search_path, and then the vector
 # types and operators (in public) aren't found when its indexes are rebuilt.
-# Applied as the dump is written, so the kept dump restores as it is.
 SEARCH_PATH = (
-    b"SELECT pg_catalog.set_config('search_path', '', false);",
-    b"SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', true);",
+    "SELECT pg_catalog.set_config('search_path', '', false);",
+    "SELECT pg_catalog.set_config('search_path', 'public, pg_catalog', true);",
 )
 
 
@@ -129,19 +124,15 @@ def extensions(image):
 class Pg:
     """A throw-away Postgres container on a data folder, without network."""
 
-    def __init__(self, name, image, data, pgdata, env, user, dumps=None):
-        """dumps: a folder to mount read-only at DUMP_MOUNT, for restore()."""
+    def __init__(self, name, image, data, pgdata, env, user):
         self.name, self.user = name, user
         fd, self.envfile = tempfile.mkstemp(prefix="lm-server-pg-")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.writelines(f"{k}={v}\n" for k, v in env.items())
-        mounts = ["-v", f"{data}:{pgdata}:Z"]
-        if dumps:
-            mounts += ["-v", f"{dumps}:{DUMP_MOUNT}:ro,Z"]
         try:
             run("podman", "rm", "-f", "--ignore", name, timeout=120)
             sh("podman", "run", "-d", "--name", name, "--network", "none", "--shm-size", "256m",
-               "--env-file", self.envfile, "-e", f"PGDATA={pgdata}", *mounts,
+               "--env-file", self.envfile, "-e", f"PGDATA={pgdata}", "-v", f"{data}:{pgdata}:Z",
                image, timeout=1800)
             wait_ready(name, user, own=True)
         except BaseException:
@@ -152,26 +143,32 @@ class Pg:
         return sh("podman", "exec", self.name, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
                   "-U", self.user, "-d", db, "-c", sql).strip()
 
-    def dump(self, path, *cmd, skip=None):
-        """cmd's output into path, line by line (bytes: any encoding), without
-        the lines skip matches and with SEARCH_PATH applied."""
-        with open(path, "wb") as f, tempfile.TemporaryFile() as err:
-            p = subprocess.Popen(("podman", "exec", self.name, *cmd),
-                                 stdout=subprocess.PIPE, stderr=err)
-            for line in p.stdout:
-                if skip is None or not skip(line):
-                    f.write(line.replace(*SEARCH_PATH))
+    def dump(self, path, *cmd):
+        with open(path, "w", encoding="utf-8") as f:
+            r = subprocess.run(("podman", "exec", self.name, *cmd), stdout=f,
+                               stderr=subprocess.PIPE, text=True)
+        if r.returncode:
+            raise RuntimeError(f"{cmd[0]}: {r.stderr.strip()[-1500:]}")
+
+    def restore(self, path, skip=None):
+        """Feeds a dump to psql (any error stops it)."""
+        with open(path, encoding="utf-8", errors="surrogateescape") as src, \
+                tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as err:
+            p = subprocess.Popen(
+                ("podman", "exec", "-i", self.name, "psql", "-Xq", "-v", "ON_ERROR_STOP=1",
+                 "-U", self.user, "-d", "postgres"),
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err,
+                text=True, encoding="utf-8", errors="surrogateescape")
+            try:
+                for line in src:
+                    if skip is None or not skip(line):
+                        p.stdin.write(line.replace(*SEARCH_PATH))
+                p.stdin.close()
+            except BrokenPipeError:
+                pass  # psql stopped at an error: its exit code says so
             if p.wait():
                 err.seek(0)
-                raise RuntimeError(f"{cmd[0]}: {err.read().decode(errors='replace').strip()[-1500:]}")
-
-    def restore(self, path):
-        """Restores a dump from the mounted dump folder (any error stops it)."""
-        r = run("podman", "exec", "-u", "root", self.name, "psql", "-Xq", "-v", "ON_ERROR_STOP=1",
-                "-U", self.user, "-d", "postgres", "-f", f"{DUMP_MOUNT}/{os.path.basename(path)}",
-                timeout=None)
-        if r.returncode:
-            raise RuntimeError(f"restoring {os.path.basename(path)}: {r.stderr.strip()[-1500:]}")
+                raise RuntimeError(f"restoring {os.path.basename(path)}: {err.read().strip()[-1500:]}")
 
     def close(self):
         run("podman", "stop", "-t", "300", self.name, timeout=600)
@@ -245,10 +242,8 @@ def upgrade(c, image, dropin, text):
                     raise RuntimeError(f"database {db} uses the extension {ext}, which {image} doesn't have: "
                                        f"{r.stderr.strip()[-500:]}")
                 log(f"{name}: {db}: dropped the extension {ext} (unused, not in Postgres {new})")
-        # The superuser already exists in the new cluster (from the environment).
-        own = re.compile(rb'^(CREATE|ALTER) ROLE "?' + re.escape(user.encode()) + rb'"?[ ;]')
         dumps = [os.path.join(keep, "dump", "roles.sql")]
-        pg.dump(dumps[0], "pg_dumpall", "-U", user, "--roles-only", skip=own.match)
+        pg.dump(dumps[0], "pg_dumpall", "-U", user, "--roles-only")
         for i, db in enumerate(dbs):
             dumps.append(os.path.join(keep, "dump", f"{i:02d}-{re.sub(r'[^A-Za-z0-9_.-]', '_', db)}.sql"))
             pg.dump(dumps[-1], "pg_dump", "-U", user, "--create", "-d", db)
@@ -261,9 +256,10 @@ def upgrade(c, image, dropin, text):
         os.mkdir(data, 0o700)
         # Its superuser comes from the environment, as on a fresh install;
         # no POSTGRES_DB: the dumps create the databases.
-        pg = Pg(f"lm-server-pg{new}-restore", image, data, pgdata, dict(pg_env, POSTGRES_DB="postgres"), user,
-                dumps=os.path.join(keep, "dump"))
-        for path in dumps:
+        pg = Pg(f"lm-server-pg{new}-restore", image, data, pgdata, dict(pg_env, POSTGRES_DB="postgres"), user)
+        own = re.compile(rf'^(CREATE|ALTER) ROLE "?{re.escape(user)}"?[ ;]')
+        pg.restore(dumps[0], skip=own.match)
+        for path in dumps[1:]:
             pg.restore(path)
             log(f"{name}: restored {os.path.basename(path)}")
         sh("podman", "exec", pg.name, "vacuumdb", "-q", "-U", user, "--all", "--analyze-only", timeout=None)
